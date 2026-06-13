@@ -1,294 +1,282 @@
-//go:build unix
+//go:build unix && cgo
 
 package player
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
+
+	mpv "github.com/supersonic-app/go-mpv"
 
 	"ytmx/internal/youtube"
 )
 
 type State struct {
-	Position time.Duration
-	Duration time.Duration
-	Volume   int
-	Paused   bool
-	Idle     bool
+	Position     time.Duration
+	Duration     time.Duration
+	AudioBitrate int
+	Volume       int
+	Paused       bool
+	Idle         bool
 }
 
 type Player interface {
 	Play(youtube.Track) error
 	TogglePause() (bool, error)
+	Stop() error
 	Seek(time.Duration) error
 	AdjustVolume(int) error
 	State() (State, error)
 	Close() error
 }
 
+var ErrNotPlaying = errors.New("nothing is playing")
+
 type MPV struct {
 	mu        sync.Mutex
-	cmd       *exec.Cmd
-	socket    string
-	logFile   *os.File
-	lastError string
+	client    *mpv.Mpv
+	eventDone chan struct{}
+	state     State
+	playing   bool
+	closed    bool
 }
 
-func NewMPV() *MPV {
-	return &MPV{}
+func NewMPV() (*MPV, error) {
+	client := mpv.Create()
+	if client == nil {
+		return nil, errors.New("create libmpv client")
+	}
+
+	options := map[string]string{
+		"audio-client-name":      "ytmx",
+		"force-window":           "no",
+		"idle":                   "yes",
+		"input-default-bindings": "no",
+		"input-vo-keyboard":      "no",
+		"osc":                    "no",
+		"terminal":               "no",
+		"video":                  "no",
+	}
+	for name, value := range options {
+		if err := client.SetOptionString(name, value); err != nil {
+			client.TerminateDestroy()
+			return nil, fmt.Errorf("set libmpv option %q: %w", name, err)
+		}
+	}
+	if err := client.Initialize(); err != nil {
+		client.TerminateDestroy()
+		return nil, fmt.Errorf("initialize libmpv: %w", err)
+	}
+
+	p := &MPV{
+		client:    client,
+		eventDone: make(chan struct{}),
+		state:     State{Volume: 100, Idle: true},
+	}
+	go p.eventLoop(client)
+	return p, nil
 }
 
 func (p *MPV) Play(track youtube.Track) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	_ = p.stopLocked()
-	p.lastError = ""
-	p.socket = filepath.Join(os.TempDir(), fmt.Sprintf("ytmx-mpv-%d.sock", time.Now().UnixNano()))
-
-	logFile, err := os.CreateTemp("", "ytmx-mpv-*.log")
-	if err != nil {
-		return fmt.Errorf("create mpv log: %w", err)
-	}
-	p.logFile = logFile
-
-	cmd := exec.Command("mpv",
-		"--no-video",
-		"--force-window=no",
-		"--audio-client-name=ytmx",
-		"--input-ipc-server="+p.socket,
-		"--",
-		track.URL,
-	)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	if err := cmd.Start(); err != nil {
-		p.cleanupLocked()
-		return fmt.Errorf("start mpv: %w", err)
+	if err := p.readyLocked(); err != nil {
+		return err
 	}
 
-	p.cmd = cmd
-	exited := make(chan struct{})
-	go p.wait(cmd, exited)
-
-	socketReady := false
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if !socketReady {
-			if _, err := os.Stat(p.socket); err == nil {
-				socketReady = true
-			}
-		}
-		if socketReady {
-			var idle bool
-			if err := p.getPropertyLocked("core-idle", &idle); err == nil && !idle {
-				return nil
-			}
-		}
-		select {
-		case <-exited:
-			return p.processErrorLocked("mpv exited before playback started")
-		default:
-		}
-		time.Sleep(25 * time.Millisecond)
+	if err := p.client.Command([]string{"loadfile", track.URL, "replace"}); err != nil {
+		return fmt.Errorf("play track: %w", err)
 	}
-	err = p.processErrorLocked("mpv did not start playback")
-	_ = p.stopLocked()
-	return err
+	p.playing = true
+	p.state.Position = 0
+	p.state.Duration = 0
+	p.state.AudioBitrate = 0
+	p.state.Paused = false
+	p.state.Idle = false
+	return nil
 }
 
 func (p *MPV) TogglePause() (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var paused bool
-	if err := p.getPropertyLocked("pause", &paused); err != nil {
+	if err := p.playingLocked(); err != nil {
 		return false, err
 	}
-	paused = !paused
-	return paused, p.commandLocked([]any{"set_property", "pause", paused}, nil)
+
+	paused := !p.state.Paused
+	if err := p.client.SetProperty("pause", mpv.FORMAT_FLAG, paused); err != nil {
+		return false, p.normalizeErrorLocked(err)
+	}
+	p.state.Paused = paused
+	return paused, nil
+}
+
+func (p *MPV) Stop() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.readyLocked(); err != nil {
+		return err
+	}
+	if !p.playing {
+		return nil
+	}
+
+	if err := p.client.Command([]string{"stop"}); err != nil {
+		return p.normalizeErrorLocked(err)
+	}
+	p.clearStateLocked()
+	return nil
 }
 
 func (p *MPV) Seek(delta time.Duration) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.commandLocked([]any{"seek", delta.Seconds(), "relative"}, nil)
+	if err := p.playingLocked(); err != nil {
+		return err
+	}
+	if err := p.client.Command([]string{"seek", fmt.Sprintf("%.3f", delta.Seconds()), "relative"}); err != nil {
+		return p.normalizeErrorLocked(err)
+	}
+	return nil
 }
 
 func (p *MPV) AdjustVolume(delta int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.commandLocked([]any{"add", "volume", delta}, nil)
+	if err := p.playingLocked(); err != nil {
+		return err
+	}
+	if err := p.client.Command([]string{"add", "volume", fmt.Sprintf("%d", delta)}); err != nil {
+		return p.normalizeErrorLocked(err)
+	}
+	return nil
 }
 
 func (p *MPV) State() (State, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.playingLocked(); err != nil {
+		return State{}, err
+	}
 
-	var state State
-	if err := p.getPropertyLocked("time-pos", &state.Position); err != nil {
-		return State{}, err
+	if value, err := p.client.GetProperty("time-pos", mpv.FORMAT_DOUBLE); err == nil {
+		p.state.Position = secondsToDuration(value)
+	} else if !propertyUnavailable(err) {
+		return State{}, p.normalizeErrorLocked(err)
 	}
-	if err := p.getPropertyLocked("duration", &state.Duration); err != nil {
-		return State{}, err
+	if value, err := p.client.GetProperty("duration", mpv.FORMAT_DOUBLE); err == nil {
+		p.state.Duration = secondsToDuration(value)
+	} else if !propertyUnavailable(err) {
+		return State{}, p.normalizeErrorLocked(err)
 	}
-	if err := p.getPropertyLocked("volume", &state.Volume); err != nil {
-		return State{}, err
+	if value, err := p.client.GetProperty("audio-bitrate", mpv.FORMAT_DOUBLE); err == nil {
+		p.state.AudioBitrate = int(value.(float64))
+	} else if propertyUnavailable(err) {
+		p.state.AudioBitrate = 0
+	} else {
+		return State{}, p.normalizeErrorLocked(err)
 	}
-	if err := p.getPropertyLocked("pause", &state.Paused); err != nil {
-		return State{}, err
+	if value, err := p.client.GetProperty("volume", mpv.FORMAT_DOUBLE); err == nil {
+		p.state.Volume = int(value.(float64))
+	} else if !propertyUnavailable(err) {
+		return State{}, p.normalizeErrorLocked(err)
 	}
-	_ = p.getPropertyLocked("idle-active", &state.Idle)
-	return state, nil
+	if value, err := p.client.GetProperty("pause", mpv.FORMAT_FLAG); err == nil {
+		p.state.Paused = value.(bool)
+	} else if !propertyUnavailable(err) {
+		return State{}, p.normalizeErrorLocked(err)
+	}
+	return p.state, nil
 }
 
 func (p *MPV) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.stopLocked()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.playing = false
+	client := p.client
+	eventDone := p.eventDone
+	p.mu.Unlock()
+
+	client.Wakeup()
+	<-eventDone
+	client.TerminateDestroy()
+	return nil
 }
 
-func (p *MPV) wait(cmd *exec.Cmd, exited chan<- struct{}) {
-	err := cmd.Wait()
-	close(exited)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cmd != cmd {
-		return
+func (p *MPV) eventLoop(client *mpv.Mpv) {
+	defer close(p.eventDone)
+	for {
+		event := client.WaitEvent(0.25)
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		switch event.Event_Id {
+		case mpv.EVENT_END_FILE:
+			if finalEndFile(event.Data) && p.idleLocked() {
+				p.clearStateLocked()
+			}
+		case mpv.EVENT_SHUTDOWN:
+			p.clearStateLocked()
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
 	}
-	if err != nil {
-		p.lastError = p.readLogLocked()
-	}
-	p.cmd = nil
 }
 
-func (p *MPV) getPropertyLocked(name string, target any) error {
-	var raw json.RawMessage
-	if err := p.commandLocked([]any{"get_property", name}, &raw); err != nil {
+func (p *MPV) readyLocked() error {
+	if p.closed || p.client == nil {
+		return errors.New("libmpv player is closed")
+	}
+	return nil
+}
+
+func (p *MPV) playingLocked() error {
+	if err := p.readyLocked(); err != nil {
 		return err
 	}
-
-	switch value := target.(type) {
-	case *time.Duration:
-		var seconds float64
-		if bytes.Equal(raw, []byte("null")) {
-			*value = 0
-			return nil
-		}
-		if err := json.Unmarshal(raw, &seconds); err != nil {
-			return err
-		}
-		*value = time.Duration(seconds * float64(time.Second))
-	case *int:
-		var number float64
-		if err := json.Unmarshal(raw, &number); err != nil {
-			return err
-		}
-		*value = int(number)
-	default:
-		if err := json.Unmarshal(raw, target); err != nil {
-			return err
-		}
+	if !p.playing {
+		return ErrNotPlaying
 	}
 	return nil
 }
 
-func (p *MPV) commandLocked(command []any, target any) error {
-	if p.cmd == nil {
-		if p.lastError != "" {
-			return errors.New(p.lastError)
-		}
-		return errors.New("nothing is playing")
+func (p *MPV) normalizeErrorLocked(err error) error {
+	if propertyUnavailable(err) || errors.Is(err, mpv.ERROR_NOTHING_TO_PLAY) {
+		p.clearStateLocked()
+		return ErrNotPlaying
 	}
+	return err
+}
 
-	conn, err := net.DialTimeout("unix", p.socket, time.Second)
+func (p *MPV) idleLocked() bool {
+	value, err := p.client.GetProperty("idle-active", mpv.FORMAT_FLAG)
 	if err != nil {
-		return p.processErrorLocked("connect to mpv")
+		return true
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-
-	request := struct {
-		Command []any `json:"command"`
-	}{Command: command}
-	if err := json.NewEncoder(conn).Encode(request); err != nil {
-		return fmt.Errorf("send mpv command: %w", err)
-	}
-
-	var response struct {
-		Error string          `json:"error"`
-		Data  json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&response); err != nil {
-		return fmt.Errorf("read mpv response: %w", err)
-	}
-	if response.Error != "success" {
-		return fmt.Errorf("mpv: %s", response.Error)
-	}
-	if target != nil {
-		raw, ok := target.(*json.RawMessage)
-		if !ok {
-			return errors.New("invalid mpv response target")
-		}
-		*raw = response.Data
-	}
-	return nil
+	idle, ok := value.(bool)
+	return !ok || idle
 }
 
-func (p *MPV) stopLocked() error {
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-		p.cmd = nil
-	}
-	p.cleanupLocked()
-	return nil
+func (p *MPV) clearStateLocked() {
+	volume := p.state.Volume
+	p.state = State{Volume: volume, Idle: true}
+	p.playing = false
 }
 
-func (p *MPV) cleanupLocked() {
-	if p.socket != "" {
-		_ = os.Remove(p.socket)
-		p.socket = ""
-	}
-	if p.logFile != nil {
-		name := p.logFile.Name()
-		_ = p.logFile.Close()
-		_ = os.Remove(name)
-		p.logFile = nil
-	}
+func propertyUnavailable(err error) bool {
+	return errors.Is(err, mpv.ERROR_PROPERTY_UNAVAILABLE)
 }
 
-func (p *MPV) processErrorLocked(prefix string) error {
-	details := p.readLogLocked()
-	if details == "" {
-		details = p.lastError
-	}
-	if details == "" {
-		return errors.New(prefix)
-	}
-	return fmt.Errorf("%s: %s", prefix, details)
-}
-
-func (p *MPV) readLogLocked() string {
-	if p.logFile == nil {
-		return ""
-	}
-	_ = p.logFile.Sync()
-	data, err := os.ReadFile(p.logFile.Name())
-	if err != nil {
-		return ""
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) > 4 {
-		lines = lines[len(lines)-4:]
-	}
-	return strings.Join(lines, " ")
+func secondsToDuration(value any) time.Duration {
+	return time.Duration(value.(float64) * float64(time.Second))
 }
