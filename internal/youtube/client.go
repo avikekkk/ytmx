@@ -1,15 +1,14 @@
 package youtube
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ghoshRitesh12/brooktube"
 )
 
 const defaultLimit = 20
@@ -31,101 +30,169 @@ func (t Track) DurationText() string {
 }
 
 type Searcher interface {
-	Search(context.Context, string) ([]Track, error)
+	Search(context.Context, string, int) (SearchPage, error)
+}
+
+type SearchPage struct {
+	Tracks  []Track
+	HasNext bool
 }
 
 type Client struct {
-	Limit int
+	Limit    int
+	provider musicProvider
 }
 
 func NewClient() Client {
-	return Client{Limit: defaultLimit}
+	return Client{
+		Limit:    defaultLimit,
+		provider: brookProvider{},
+	}
 }
 
-type searchResult struct {
-	ID         string      `json:"id"`
-	Title      string      `json:"title"`
-	Channel    string      `json:"channel"`
-	Uploader   string      `json:"uploader"`
-	Duration   interface{} `json:"duration"`
-	WebpageURL string      `json:"webpage_url"`
-	URL        string      `json:"url"`
+type musicSong struct {
+	VideoID  string
+	Title    string
+	Artist   string
+	Duration string
 }
 
-func (c Client) Search(ctx context.Context, query string) ([]Track, error) {
+type musicProvider interface {
+	SearchSongs(context.Context, string, string) ([]musicSong, string, error)
+}
+
+type brookProvider struct{}
+
+type brookResult struct {
+	songs        []musicSong
+	continuation string
+	err          error
+}
+
+func (p brookProvider) SearchSongs(ctx context.Context, query, continuation string) ([]musicSong, string, error) {
+	result := make(chan brookResult, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				result <- brookResult{err: fmt.Errorf("BrookTube panic: %v", recovered)}
+			}
+		}()
+
+		client := brooktube.New()
+		if continuation == "" {
+			page, err := client.Search.GetSongResults(query)
+			if err != nil {
+				result <- brookResult{err: err}
+				return
+			}
+			songs := make([]musicSong, 0, len(page.Contents))
+			for _, song := range page.Contents {
+				songs = append(songs, musicSong{
+					VideoID:  song.VideoId,
+					Title:    song.Name,
+					Artist:   song.ChannelName,
+					Duration: song.Duration,
+				})
+			}
+			result <- brookResult{
+				songs:        songs,
+				continuation: page.Info.ContinuationToken,
+			}
+			return
+		}
+
+		page, err := client.Search.GetNextSongResults(query, continuation)
+		if err != nil {
+			result <- brookResult{err: err}
+			return
+		}
+		songs := make([]musicSong, 0, len(page.Contents))
+		for _, song := range page.Contents {
+			songs = append(songs, musicSong{
+				VideoID:  song.VideoId,
+				Title:    song.Name,
+				Artist:   song.ChannelName,
+				Duration: song.Duration,
+			})
+		}
+		result <- brookResult{
+			songs:        songs,
+			continuation: page.Info.ContinuationToken,
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	case page := <-result:
+		return page.songs, page.continuation, page.err
+	}
+}
+
+func (c Client) Search(ctx context.Context, query string, page int) (SearchPage, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, errors.New("search query is empty")
+		return SearchPage{}, errors.New("search query is empty")
+	}
+	if page < 1 {
+		page = 1
+	}
+
+	provider := c.provider
+	if provider == nil {
+		provider = brookProvider{}
+	}
+
+	var (
+		songs        []musicSong
+		continuation string
+		err          error
+	)
+	for currentPage := 1; currentPage <= page; currentPage++ {
+		songs, continuation, err = provider.SearchSongs(ctx, query, continuation)
+		if err != nil {
+			return SearchPage{}, fmt.Errorf("YouTube Music search failed: %w", err)
+		}
+		if currentPage < page && continuation == "" {
+			return SearchPage{}, nil
+		}
 	}
 
 	limit := c.Limit
 	if limit <= 0 {
 		limit = defaultLimit
 	}
+	songs = songs[:min(limit, len(songs))]
 
-	cmd := exec.CommandContext(ctx, "yt-dlp",
-		"--dump-single-json",
-		"--flat-playlist",
-		"--no-warnings",
-		fmt.Sprintf("ytsearch%d:%s", limit, query),
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("yt-dlp search failed: %s", strings.TrimSpace(stderr.String()))
-		}
-		return nil, fmt.Errorf("yt-dlp search failed: %w", err)
-	}
-
-	var payload struct {
-		Entries []searchResult `json:"entries"`
-	}
-	if err := json.Unmarshal(output, &payload); err != nil {
-		return nil, fmt.Errorf("decode yt-dlp results: %w", err)
-	}
-
-	tracks := make([]Track, 0, len(payload.Entries))
-	for _, entry := range payload.Entries {
-		if entry.ID == "" || entry.Title == "" {
+	tracks := make([]Track, 0, len(songs))
+	for _, song := range songs {
+		if song.VideoID == "" || song.Title == "" {
 			continue
 		}
-		artist := entry.Channel
-		if artist == "" {
-			artist = entry.Uploader
-		}
-		url := entry.WebpageURL
-		if url == "" || !strings.HasPrefix(url, "http") {
-			url = entry.URL
-		}
-		if url == "" || !strings.HasPrefix(url, "http") {
-			url = "https://www.youtube.com/watch?v=" + entry.ID
-		}
 		tracks = append(tracks, Track{
-			ID:       entry.ID,
-			Title:    entry.Title,
-			Artist:   artist,
-			Duration: parseDuration(entry.Duration),
-			URL:      url,
+			ID:       song.VideoID,
+			Title:    song.Title,
+			Artist:   song.Artist,
+			Duration: parseMusicDuration(song.Duration),
+			URL:      "https://music.youtube.com/watch?v=" + song.VideoID,
 		})
 	}
-	if len(tracks) == 0 && stderr.Len() > 0 {
-		return nil, fmt.Errorf("yt-dlp search failed: %s", strings.TrimSpace(stderr.String()))
-	}
-	return tracks, nil
+	return SearchPage{Tracks: tracks, HasNext: continuation != ""}, nil
 }
 
-func parseDuration(value interface{}) time.Duration {
-	switch duration := value.(type) {
-	case float64:
-		return time.Duration(duration * float64(time.Second))
-	case string:
-		seconds, err := strconv.ParseFloat(duration, 64)
-		if err == nil {
-			return time.Duration(seconds * float64(time.Second))
-		}
+func parseMusicDuration(value string) time.Duration {
+	parts := strings.Split(value, ":")
+	if len(parts) == 0 {
+		return 0
 	}
-	return 0
+
+	var seconds int64
+	for _, part := range parts {
+		number, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || number < 0 {
+			return 0
+		}
+		seconds = seconds*60 + number
+	}
+	return time.Duration(seconds) * time.Second
 }

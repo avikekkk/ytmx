@@ -1,10 +1,10 @@
 .PHONY: build run test
 
 build:
-	go build -buildvcs=false ./cmd/ytmx
+	@set -a; [ ! -f .env ] || . ./.env; set +a; go build -buildvcs=false ./cmd/ytmx
 
 run:
-	go run -buildvcs=false ./cmd/ytmx
+	@set -a; [ ! -f .env ] || . ./.env; set +a; go run -buildvcs=false ./cmd/ytmx
 
 test:
 	go test ./...
